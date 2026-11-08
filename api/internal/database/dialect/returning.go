@@ -185,6 +185,29 @@ func (k *keySet) cond(cols []string) []node {
 	return append(lhs, kw("IN"), paren(joinTop(tuples)...))
 }
 
+// orInsertedByKey widens the read-back of an upsert whose arbiter is a partial
+// unique index (ON CONFLICT (col) WHERE pred). PostgreSQL only arbitrates rows
+// that satisfy pred; a row that does not can never conflict there, so it is
+// always inserted, under the key it was written with. Reading back by
+// conflict target AND pred alone misses exactly those rows — e.g. importing a
+// non-default DNS provider through ON CONFLICT (is_default) WHERE is_default
+// = true returned no rows. The result is (conflictCond) OR pk IN (...): an
+// updated row is found by its conflict target, an inserted one by its key.
+//
+// The keys must be known before the write; with AUTO_INCREMENT keys the
+// condition is returned unchanged.
+func orInsertedByKey(conflictCond []node, pk *keySet, pkCols []string, useLastID bool) []node {
+	if useLastID || len(pkCols) == 0 || len(pk.keys) == 0 {
+		return conflictCond
+	}
+	for _, row := range pk.keys {
+		if len(row) != len(pkCols) {
+			return conflictCond
+		}
+	}
+	return []node{paren(conflictCond...), kw("OR"), paren(pk.cond(pkCols)...)}
+}
+
 func (c *conn) returningBody(ctx context.Context, p *Plan, args []driver.NamedValue) (driver.Rows, error) {
 	ret := p.ret
 	meta, err := c.tableMeta(ctx, ret.table)
@@ -347,6 +370,10 @@ func (c *conn) insertReturning(ctx context.Context, ret *returning, meta *tableM
 	}
 	affected, _ := res.RowsAffected()
 
+	// The primary keys the rows were written with, kept for the partial-index
+	// upserts below. ks itself is replaced when an upsert reads back by its
+	// conflict target; the slots stay valid because that set extends ks.synth.
+	pkKeys, pkCols := ks, meta.pk
 	keyCols := meta.pk
 	switch {
 	case ret.upsert && ret.conflictExprs != nil:
@@ -376,6 +403,7 @@ func (c *conn) insertReturning(ctx context.Context, ret *returning, meta *tableM
 		cond = []node{paren(cond...)}
 		if len(ret.conflictWhere) > 0 {
 			cond = append(cond, kw("AND"), paren(clone(ret.conflictWhere)...))
+			cond = orInsertedByKey(cond, pkKeys, pkCols, useLastID)
 		}
 		return c.selectBack(ctx, ret, cond, args, ks.synth)
 	case ret.upsert:
@@ -414,6 +442,7 @@ func (c *conn) insertReturning(ctx context.Context, ret *returning, meta *tableM
 			// The arbiter is a partial unique index: the key is unique only
 			// among rows matching its predicate.
 			cond := append(ks.cond(keyCols), kw("AND"), paren(clone(ret.conflictWhere)...))
+			cond = orInsertedByKey(cond, pkKeys, pkCols, useLastID)
 			return c.selectBack(ctx, ret, cond, args, ks.synth)
 		}
 	case useLastID:

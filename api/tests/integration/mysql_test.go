@@ -147,6 +147,77 @@ func TestMySQLEveryQueryPrepares(t *testing.T) {
 	t.Logf("%d statements prepared on MySQL", prepared)
 }
 
+// TestMySQLPartialIndexUpsertReturning runs the backup importer's DNS provider
+// upsert, whose arbiter is a partial unique index. A row outside the index's
+// predicate can never conflict, so PostgreSQL always inserts it; the MySQL
+// read-back used to look for it by conflict target AND predicate and found
+// nothing ("sql: no rows in result set"), which failed every restore of a
+// backup holding a non-default DNS provider.
+func TestMySQLPartialIndexUpsertReturning(t *testing.T) {
+	db := freshMySQL(t)
+	if err := db.RunMigrations(); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	const upsert = `
+		INSERT INTO dns_providers (name, provider_type, credentials, is_default)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (is_default) WHERE is_default = true DO UPDATE
+		SET name = EXCLUDED.name, provider_type = EXCLUDED.provider_type,
+		    credentials = EXCLUDED.credentials, updated_at = NOW()
+		RETURNING id
+	`
+	run := func(name string, isDefault bool) string {
+		t.Helper()
+		tx, err := db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		if err := tx.QueryRow(upsert, name, "cloudflare", `{}`, isDefault).Scan(&id); err != nil {
+			tx.Rollback()
+			t.Fatalf("upsert %s (is_default=%v): %v", name, isDefault, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	nameOf := func(id string) string {
+		t.Helper()
+		var name string
+		if err := db.QueryRow(`SELECT name FROM dns_providers WHERE id = $1`, id).Scan(&name); err != nil {
+			t.Fatalf("read back %s: %v", id, err)
+		}
+		return name
+	}
+
+	plain1 := run("plain-1", false)
+	plain2 := run("plain-2", false)
+	if plain1 == "" || plain1 == plain2 {
+		t.Fatalf("non-default inserts returned ids %q and %q", plain1, plain2)
+	}
+	if got := nameOf(plain2); got != "plain-2" {
+		t.Fatalf("id %s names %q, want plain-2", plain2, got)
+	}
+
+	def := run("default-1", true)
+	again := run("default-2", true) // conflicts: updates the default row in place
+	if again != def {
+		t.Fatalf("conflicting upsert returned %s, want the existing default row %s", again, def)
+	}
+	if got := nameOf(def); got != "default-2" {
+		t.Fatalf("default row names %q after the conflicting upsert, want default-2", got)
+	}
+
+	var n int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM dns_providers`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 3 {
+		t.Fatalf("%d dns_providers rows, want 3", n)
+	}
+}
+
 func oneLine(s string) string {
 	s = strings.Join(strings.Fields(s), " ")
 	if len(s) > 300 {

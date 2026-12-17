@@ -33,6 +33,12 @@ type Schema struct {
 	initData    []DataStatement
 	upgradeData []DataStatement
 
+	// blockData holds the INSERT/UPDATE/DELETE statements found inside DO
+	// blocks, by source. They are not run with upgradeData: their guards read
+	// PostgreSQL catalogs, so whether one applies on MySQL is decided by the
+	// caller (see database.mysqlDataUpgrades).
+	blockData map[string][]DataStatement
+
 	source string // what is being replayed, for skip records
 
 	// rendering results, filled by finish()
@@ -64,6 +70,11 @@ type Column struct {
 	NotNull bool
 	Default []token // PostgreSQL expression; nil when there is none
 	Serial  bool    // serial/bigserial/identity/nextval: AUTO_INCREMENT
+	// DefaultByUpgrade is set when an upgrade-list ALTER COLUMN SET/DROP
+	// DEFAULT decided the default. PostgreSQL replays those on every boot, so
+	// an existing install takes the new default; Sync does the same on MySQL.
+	// A default written only in 001_init.sql reaches new installs alone.
+	DefaultByUpgrade bool
 }
 
 // Key is a primary key or unique constraint.

@@ -17,6 +17,10 @@ var excludedTables = map[string]string{
 		"the app reads and writes dashboard_stats_hourly",
 }
 
+// initSource is the source name of the statements of 001_init.sql, which
+// runs on a fresh install only.
+const initSource = "001_init.sql"
+
 // Build replays the PostgreSQL schema (initSQL, then each upgrade in order)
 // into a model ready to render for MySQL.
 func Build(initSQL string, upgrades []Upgrade, opts Options) (*Schema, error) {
@@ -28,12 +32,13 @@ func Build(initSQL string, upgrades []Upgrade, opts Options) (*Schema, error) {
 		children:       map[string]bool{},
 		updatedAtFuncs: map[string]bool{},
 		retired:        map[string]bool{},
+		blockData:      map[string][]DataStatement{},
 	}
 	for _, name := range opts.RetiredIndexes {
 		s.retired[strings.ToLower(name)] = true
 	}
 
-	s.source = "001_init.sql"
+	s.source = initSource
 	for _, stmt := range splitStatements(initSQL) {
 		if err := s.apply(stmt, &s.initData); err != nil {
 			return nil, fmt.Errorf("001_init.sql: %w\nstatement: %s", err, truncate(stmt))
@@ -638,8 +643,10 @@ func (s *Schema) alterAction(t *Table, action []token) error {
 		switch {
 		case c.acceptWords("SET", "DEFAULT"):
 			col.Default = c.toks[c.pos:]
+			col.DefaultByUpgrade = col.DefaultByUpgrade || s.source != initSource
 		case c.acceptWords("DROP", "DEFAULT"):
 			col.Default = nil
+			col.DefaultByUpgrade = col.DefaultByUpgrade || s.source != initSource
 		case c.acceptWords("SET", "NOT", "NULL"):
 			col.NotNull = true
 		case c.acceptWords("DROP", "NOT", "NULL"):

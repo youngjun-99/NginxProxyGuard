@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"nginx-proxy-guard/internal/database/dialect"
@@ -15,7 +17,7 @@ import (
 type SyncReport struct {
 	Executed []string    // DDL that ran
 	Failed   []SyncError // DDL the server refused
-	Drift    []string    // differences Sync does not repair (it never alters existing objects)
+	Drift    []string    // differences Sync does not repair (it never retypes or drops)
 	Created  []string    // tables created by this run
 }
 
@@ -46,6 +48,7 @@ type liveSchema struct {
 	tables      map[string]bool
 	views       map[string]bool
 	columns     map[string]map[string]string // table -> column -> COLUMN_TYPE
+	defaults    map[string]map[string]liveDefault
 	viewColumns map[string][]string
 	indexes     map[string]map[string]bool // table -> index name
 	constraints map[string]bool            // FK and CHECK names, schema-wide
@@ -53,12 +56,15 @@ type liveSchema struct {
 
 // Sync brings the connected MySQL database up to the model.
 //
-// It only ever adds: missing tables (whole, with their keys and checks),
-// missing columns, indexes, checks and foreign keys, and views whose column
-// list changed. It never drops, retypes or rewrites an existing object —
-// a schema change that needs that is a migration of its own — and reports
-// such differences as drift. Every statement runs on its own, so one the
-// server refuses does not stop the rest; the refusals are in the report.
+// It adds missing tables (whole, with their keys and checks), missing
+// columns, indexes, checks and foreign keys, and views whose column list
+// changed. The one change it makes to an existing column is its default, and
+// only where an upgrade-list ALTER COLUMN SET/DROP DEFAULT decided it: those
+// run on every PostgreSQL boot, so existing installs take the new default
+// there too. It never drops, retypes or otherwise rewrites an existing
+// object — a schema change that needs that is a migration of its own — and
+// reports such differences as drift. Every statement runs on its own, so one
+// the server refuses does not stop the rest; the refusals are in the report.
 // Running it again changes nothing.
 func (s *Schema) Sync(ctx context.Context, db *sql.DB) (*SyncReport, error) {
 	live, err := readLive(ctx, db)
@@ -98,6 +104,39 @@ func (s *Schema) Sync(ctx context.Context, db *sql.DB) (*SyncReport, error) {
 				stmt += " AFTER " + quoteIdent(p.columns[i-1].name)
 			}
 			exec(stmt)
+		}
+		var createDefaults map[string]string
+		for _, d := range p.defaults {
+			have, ok := live.defaults[name][d.column]
+			if !ok {
+				continue // just added, with the default it should have
+			}
+			if have.generated && !have.value.Valid {
+				// MySQL before 8.0.2x reports every TEXT expression default
+				// as NULL in information_schema; SHOW CREATE TABLE has it.
+				if createDefaults == nil {
+					if createDefaults, err = readCreateTableDefaults(ctx, db, name); err != nil {
+						return nil, err
+					}
+				}
+				have.expression = createDefaults[d.column]
+			}
+			same, known := have.matches(d.want)
+			switch {
+			case same:
+			case !known:
+				report.Drift = append(report.Drift, fmt.Sprintf("%s.%s: cannot compare the default this server reports with the schema's %s", name, d.column, orNone(d.want)))
+			case !d.expr && d.want == "":
+				exec(fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s DROP DEFAULT", quoteIdent(name), quoteIdent(d.column)))
+			case !d.expr:
+				exec(fmt.Sprintf("ALTER TABLE %s ALTER COLUMN %s SET DEFAULT %s", quoteIdent(name), quoteIdent(d.column), d.want))
+			case sameType(cols[d.column], strings.ToLower(columnTypeOf(d.def))) && have.nullable != strings.Contains(d.def, " NOT NULL"):
+				// MODIFY restates the whole column; it is only safe while the
+				// type and nullability it states are the ones the column has.
+				exec(fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s", quoteIdent(name), d.def))
+			default:
+				report.Drift = append(report.Drift, fmt.Sprintf("%s.%s: the default should be %s, but the column's type or nullability differs from the schema", name, d.column, orNone(d.want)))
+			}
 		}
 		for _, k := range p.keys {
 			if k.name == "" { // primary key
@@ -146,6 +185,7 @@ func readLive(ctx context.Context, db *sql.DB) (*liveSchema, error) {
 		tables:      map[string]bool{},
 		views:       map[string]bool{},
 		columns:     map[string]map[string]string{},
+		defaults:    map[string]map[string]liveDefault{},
 		viewColumns: map[string][]string{},
 		indexes:     map[string]map[string]bool{},
 		constraints: map[string]bool{},
@@ -174,13 +214,14 @@ func readLive(ctx context.Context, db *sql.DB) (*liveSchema, error) {
 	}
 
 	rows, err = db.QueryContext(ctx, dialect.Raw(
-		"SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"))
+		"SELECT TABLE_NAME, COLUMN_NAME, COLUMN_TYPE, COLUMN_DEFAULT, EXTRA, IS_NULLABLE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() ORDER BY TABLE_NAME, ORDINAL_POSITION"))
 	if err != nil {
 		return nil, fmt.Errorf("reading columns: %w", err)
 	}
 	for rows.Next() {
-		var table, col, typ string
-		if err := rows.Scan(&table, &col, &typ); err != nil {
+		var table, col, typ, extra, nullable string
+		var def sql.NullString
+		if err := rows.Scan(&table, &col, &typ, &def, &extra, &nullable); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -191,8 +232,14 @@ func readLive(ctx context.Context, db *sql.DB) (*liveSchema, error) {
 		}
 		if live.columns[table] == nil {
 			live.columns[table] = map[string]string{}
+			live.defaults[table] = map[string]liveDefault{}
 		}
 		live.columns[table][col] = strings.ToLower(typ)
+		live.defaults[table][col] = liveDefault{
+			value:     def,
+			generated: strings.Contains(strings.ToUpper(extra), "DEFAULT_GENERATED"),
+			nullable:  nullable == "YES",
+		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -279,4 +326,204 @@ func equalStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// liveDefault is a column default as information_schema.COLUMNS reports it.
+type liveDefault struct {
+	value     sql.NullString // COLUMN_DEFAULT
+	generated bool           // EXTRA has DEFAULT_GENERATED: an expression default
+	nullable  bool
+	// expression is the default as SHOW CREATE TABLE spells it, without the
+	// parentheses, read only where COLUMN_DEFAULT hides it.
+	expression string
+}
+
+// createTableString is a one-string expression default as SHOW CREATE TABLE
+// spells it: _utf8mb4'abc'.
+var createTableString = regexp.MustCompile(`^_[A-Za-z0-9]+'(.*)'$`)
+
+// generatedString is how information_schema shows an expression default that
+// is one string literal, DEFAULT ('abc'): _utf8mb4\'abc\'.
+var generatedString = regexp.MustCompile(`^_[A-Za-z0-9]+\\'(.*)\\'$`)
+
+// read returns the default as a plain value: the literal, the string of a
+// one-string expression, or null for none. known is false for what cannot be
+// read back: other expressions (UUID(), CURRENT_TIMESTAMP(6)), and the NULL
+// that MySQL before 8.0.2x reports for every TEXT expression default.
+func (d liveDefault) read() (value string, null, known bool) {
+	if !d.value.Valid && d.generated && d.expression != "" {
+		m := createTableString.FindStringSubmatch(d.expression)
+		if m == nil {
+			return "", false, false
+		}
+		return unescapeMySQL(m[1]), false, true
+	}
+	if !d.value.Valid {
+		return "", true, !d.generated
+	}
+	if !d.generated {
+		return d.value.String, false, true
+	}
+	m := generatedString.FindStringSubmatch(d.value.String)
+	if m == nil {
+		return "", false, false
+	}
+	// Two levels of escaping: information_schema's, over the stored
+	// expression's own string literal.
+	return unescapeMySQL(unescapeMySQL(m[1])), false, true
+}
+
+// matches reports whether the live default is want, a rendered DEFAULT
+// expression ("" for none). known is false when either side is an expression
+// Sync cannot compare; it then leaves the column alone.
+func (d liveDefault) matches(want string) (same, known bool) {
+	have, haveNull, ok := d.read()
+	if !ok {
+		return false, false
+	}
+	value, wantNull, ok := renderedValue(want)
+	if !ok {
+		return false, false
+	}
+	if haveNull || wantNull {
+		return haveNull == wantNull, true
+	}
+	if have == value {
+		return true, true
+	}
+	// DECIMAL reports its scale: 1.5 is shown as 1.50.
+	a, errA := strconv.ParseFloat(have, 64)
+	b, errB := strconv.ParseFloat(value, 64)
+	return errA == nil && errB == nil && a == b, true
+}
+
+var renderedNumber = regexp.MustCompile(`^-?[0-9]+(\.[0-9]+)?$`)
+
+// renderedValue is the value of a DEFAULT expression renderDefault produced,
+// in the form information_schema reports it: booleans as 1 and 0, strings
+// unquoted. ok is false for any other expression.
+func renderedValue(want string) (value string, null, ok bool) {
+	switch {
+	case want == "", strings.EqualFold(want, "NULL"):
+		return "", true, true
+	case want == "TRUE":
+		return "1", false, true
+	case want == "FALSE":
+		return "0", false, true
+	case renderedNumber.MatchString(want):
+		return want, false, true
+	}
+	lit := want
+	if strings.HasPrefix(lit, "(") && strings.HasSuffix(lit, ")") {
+		lit = lit[1 : len(lit)-1]
+	}
+	if len(lit) < 2 || lit[0] != '\'' || lit[len(lit)-1] != '\'' {
+		return "", false, false
+	}
+	inner := lit[1 : len(lit)-1]
+	if strings.Contains(strings.ReplaceAll(inner, "''", ""), "'") {
+		return "", false, false // more than one literal
+	}
+	return strings.ReplaceAll(inner, "''", "'"), false, true
+}
+
+// unescapeMySQL undoes MySQL's backslash escaping of a string literal's
+// contents.
+func unescapeMySQL(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			i++
+			switch s[i] {
+			case 'n':
+				b.WriteByte('\n')
+			case 't':
+				b.WriteByte('\t')
+			case 'r':
+				b.WriteByte('\r')
+			case '0':
+				b.WriteByte(0)
+			case 'Z':
+				b.WriteByte(26)
+			default:
+				b.WriteByte(s[i])
+			}
+			continue
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+// readCreateTableDefaults returns the expression defaults SHOW CREATE TABLE
+// states for table, column -> expression without its parentheses.
+func readCreateTableDefaults(ctx context.Context, db *sql.DB, table string) (map[string]string, error) {
+	var name, create string
+	if err := db.QueryRowContext(ctx, dialect.Raw("SHOW CREATE TABLE "+quoteIdent(table))).Scan(&name, &create); err != nil {
+		return nil, fmt.Errorf("reading the definition of %s: %w", table, err)
+	}
+	return createTableDefaults(create), nil
+}
+
+// createTableDefaults picks the DEFAULT (expr) clauses out of a SHOW CREATE
+// TABLE text, one column per line. The column name is quoted with backticks,
+// or with double quotes under ANSI_QUOTES, which NPG's sessions set.
+func createTableDefaults(create string) map[string]string {
+	out := map[string]string{}
+	for _, line := range strings.Split(create, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "`") && !strings.HasPrefix(line, `"`) {
+			continue
+		}
+		end := strings.IndexByte(line[1:], line[0])
+		if end < 0 {
+			continue
+		}
+		col := strings.ToLower(line[1 : end+1])
+		i := strings.Index(line, " DEFAULT (")
+		if i < 0 {
+			continue
+		}
+		if expr, ok := parenthesised(line[i+len(" DEFAULT "):]); ok {
+			out[col] = expr
+		}
+	}
+	return out
+}
+
+// parenthesised returns what the parenthesis s starts with encloses, reading
+// MySQL string literals ('...', with \ escapes and doubled quotes) as opaque.
+func parenthesised(s string) (string, bool) {
+	depth := 0
+	inString := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case inString && c == '\\':
+			i++
+		case inString && c == '\'' && i+1 < len(s) && s[i+1] == '\'':
+			i++
+		case c == '\'':
+			inString = !inString
+		case inString:
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+			if depth == 0 {
+				return s[1:i], true
+			}
+		}
+	}
+	return "", false
+}
+
+func orNone(want string) string {
+	if want == "" {
+		return "no default"
+	}
+	return want
 }

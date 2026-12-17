@@ -14,6 +14,20 @@ type tablePlan struct {
 	keys    []namedSQL // PRIMARY KEY, UNIQUE KEY and KEY clauses; name "" for the PK
 	checks  []namedSQL
 	notes   []string // what was changed or dropped while rendering, for the golden file
+	// defaults are the columns whose default an upgrade decided, which Sync
+	// brings existing tables in step with.
+	defaults []upgradeDefault
+}
+
+// upgradeDefault is a column default an upgrade-list statement set or
+// dropped.
+type upgradeDefault struct {
+	column string
+	want   string // rendered DEFAULT expression; "" for none
+	def    string // the whole column definition, for MODIFY COLUMN
+	// expr: TEXT and JSON take a default only in expression form, which
+	// ALTER COLUMN SET DEFAULT refuses (error 1101); MODIFY COLUMN sets it.
+	expr bool
 }
 
 // namedSQL is a clause and the object name Sync looks it up by.
@@ -219,11 +233,14 @@ func (s *Schema) renderTable(p *tablePlan, checkNames map[string]bool) error {
 	}
 
 	for _, c := range t.Columns {
-		def, err := s.columnDef(p, c, pk[c.Name])
+		def, dflt, err := s.columnDef(p, c, pk[c.Name])
 		if err != nil {
 			return fmt.Errorf("column %s: %w", c.Name, err)
 		}
 		p.columns = append(p.columns, namedSQL{name: c.Name, sql: def})
+		if c.DefaultByUpgrade && !c.Serial {
+			p.defaults = append(p.defaults, upgradeDefault{column: c.Name, want: dflt, def: def, expr: p.types[c.Name].exprDefault})
+		}
 	}
 
 	if t.PrimaryKey != nil {
@@ -286,7 +303,9 @@ func (s *Schema) renderTable(p *tablePlan, checkNames map[string]bool) error {
 	return nil
 }
 
-func (s *Schema) columnDef(p *tablePlan, c *Column, inPK bool) (string, error) {
+// columnDef renders a column definition, and its DEFAULT expression alone
+// ("" when it has none).
+func (s *Schema) columnDef(p *tablePlan, c *Column, inPK bool) (string, string, error) {
 	mt := p.types[c.Name]
 	var b strings.Builder
 	b.WriteString(quoteIdent(c.Name))
@@ -297,13 +316,15 @@ func (s *Schema) columnDef(p *tablePlan, c *Column, inPK bool) (string, error) {
 	}
 	if c.Serial {
 		b.WriteString(" AUTO_INCREMENT")
-		return b.String(), nil
+		return b.String(), "", nil
 	}
+	var dflt string
 	if c.Default != nil {
 		def, err := renderDefault(c, mt)
 		if err != nil {
 			s.skipNote("default of "+p.table.Name+"."+c.Name, err.Error())
 		} else if def != "" {
+			dflt = def
 			b.WriteString(" DEFAULT ")
 			b.WriteString(def)
 		}
@@ -311,7 +332,7 @@ func (s *Schema) columnDef(p *tablePlan, c *Column, inPK bool) (string, error) {
 	if p.table.AutoUpdatedAt && c.Name == "updated_at" && mt.datetime {
 		b.WriteString(" ON UPDATE CURRENT_TIMESTAMP(6)")
 	}
-	return b.String(), nil
+	return b.String(), dflt, nil
 }
 
 // renderDefault maps a PostgreSQL DEFAULT. "" means no default.
@@ -706,6 +727,16 @@ func (s *Schema) Render() (string, error) {
 		b.WriteString("\n")
 	}
 
+	if defaults := s.UpgradeDefaults(); len(defaults) > 0 {
+		b.WriteString("-- ---------------------------------------------------------------------------\n")
+		b.WriteString("-- Defaults an upgrade set, which Sync also brings existing tables in step with\n")
+		b.WriteString("-- ---------------------------------------------------------------------------\n")
+		for _, d := range defaults {
+			fmt.Fprintf(&b, "-- %s\n", d)
+		}
+		b.WriteString("\n")
+	}
+
 	for _, stmt := range stmts {
 		b.WriteString(stmt)
 		b.WriteString(";\n\n")
@@ -749,6 +780,28 @@ func (s *Schema) InitData() []DataStatement { return append([]DataStatement(nil)
 
 // UpgradeData returns the data statements of the upgrade list, in order.
 func (s *Schema) UpgradeData() []DataStatement { return append([]DataStatement(nil), s.upgradeData...) }
+
+// BlockData returns the data statements inside the DO blocks of source (an
+// upgrade's description, or 001_init.sql), in order. Nothing runs them on its
+// own; see the Schema.blockData field.
+func (s *Schema) BlockData(source string) []DataStatement {
+	return append([]DataStatement(nil), s.blockData[source]...)
+}
+
+// BlockDataSources lists the sources with data statements inside DO blocks.
+func (s *Schema) BlockDataSources() []string { return sortedKeys(s.blockData) }
+
+// UpgradeDefaults lists, as table.column, the columns whose default an
+// upgrade-list statement decided, which Sync keeps in step on existing tables.
+func (s *Schema) UpgradeDefaults() []string {
+	var out []string
+	for _, name := range sortedKeys(s.plans) {
+		for _, d := range s.plans[name].defaults {
+			out = append(out, name+"."+d.column)
+		}
+	}
+	return out
+}
 
 // PartitionChildren reports the partition tables the replay folded into
 // their parents.

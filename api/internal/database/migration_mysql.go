@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"log"
@@ -59,6 +60,11 @@ var (
 // the upgrade list's INSERT/UPDATE/DELETE — run through the translating
 // driver as the PostgreSQL text they are.
 //
+// Upgrade-list entries whose data statements sit in a DO block, under a
+// guard that reads PostgreSQL catalogs, have a MySQL form in
+// mysqlDataUpgrades: the guard, asked of the MySQL install, decides whether
+// the block's statements run.
+//
 // What is deliberately absent: every TimescaleDB step (hypertables,
 // compression policies, chunk repair), the native-partition and pg_trgm
 // migrations, and the legacy logs -> logs_partitioned backfill. They repair or
@@ -91,6 +97,10 @@ func (db *DB) runMySQLMigrations() error {
 	if fresh {
 		log.Println("[Migration] Fresh MySQL database: creating the schema...")
 	}
+	// Some guards read the schema the install booted with, before Sync
+	// changes it; what they decide runs after Sync, with the other upgrade
+	// data.
+	afterSync := db.prepareMySQLDataUpgrades(ctx, schema)
 	report, err := schema.Sync(ctx, db.DB)
 	if err != nil {
 		return fmt.Errorf("failed to read the MySQL schema: %w", err)
@@ -155,6 +165,12 @@ func (db *DB) runMySQLMigrations() error {
 		log.Printf("[Migration] %d upgrade data statement(s) have no MySQL form and were skipped (repairs of PostgreSQL install history): %s",
 			len(skipped), strings.Join(skipped, "; "))
 	}
+	for _, step := range afterSync {
+		if err := step.run(ctx); err != nil {
+			log.Printf("Warning: upgrade %q failed: %v", step.desc, err)
+			db.RecordMigrationFailure(step.desc, err)
+		}
+	}
 
 	if err := applyExploitRulesAutoDisableMySQL(ctx, db); err != nil {
 		log.Printf("Warning: exploit rules auto-disable migration failed: %v", err)
@@ -185,6 +201,125 @@ func mysqlBaselineUpgrades() map[string]bool {
 	}
 	log.Printf("[Migration] Warning: baseline upgrade %q not found; running every upgrade data statement on MySQL", mysqlBaselineUpgrade)
 	return nil
+}
+
+// mysqlDataUpgrade is the MySQL form of an upgrade-list entry whose data
+// statements sit in a PL/pgSQL DO block. MySQL has no anonymous blocks, and
+// the block's guard reads PostgreSQL catalogs, so MySQLSchema applies the
+// block's DDL but runs none of its statements (block, the block's INSERT,
+// UPDATE and DELETE in order, as PostgreSQL text). The form asks the guard's
+// question of the MySQL install instead. It is called before Sync, against
+// the schema the install booted with, may run statements there, and returns
+// what to run after Sync, or nil.
+type mysqlDataUpgrade func(ctx context.Context, db *DB, block []mysqlschema.DataStatement) (afterSync func(context.Context) error, err error)
+
+// mysqlDataUpgrades holds a MySQL form for every entry after
+// mysqlBaselineUpgrade with data statements in a DO block, by description.
+// Entries up to the baseline repair rows of PostgreSQL installs older than
+// MySQL support and have none. TestMySQLDataUpgradesCovered fails when an
+// entry is missing here, so a new one is decided rather than silently left
+// out.
+var mysqlDataUpgrades = map[string]mysqlDataUpgrade{
+	// Once per install, fresh ones included: the marker the block writes is
+	// what keeps a rule an operator turned back on from being turned off
+	// again.
+	"disable CRS 941310 globally by default, once": func(ctx context.Context, db *DB, block []mysqlschema.DataStatement) (func(context.Context) error, error) {
+		return func(ctx context.Context) error {
+			var done int
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 'crs_941310_default_off_v1'`).Scan(&done); err != nil {
+				return err
+			}
+			if done > 0 {
+				return nil
+			}
+			return db.execBlock(ctx, block)
+		}, nil
+	},
+
+	// The block adds the column and, in the boot that adds it only, has the
+	// hosts still at the starting values follow the global settings. Sync
+	// adds the column on MySQL, so whether it is missing is read before.
+	"fail2ban_configs.use_global": func(ctx context.Context, db *DB, block []mysqlschema.DataStatement) (func(context.Context) error, error) {
+		_, found, err := db.mysqlColumnDefault(ctx, "fail2ban_configs", "use_global")
+		if err != nil || found {
+			return nil, err
+		}
+		return func(ctx context.Context) error { return db.execBlock(ctx, block) }, nil
+	},
+
+	// While access_log_enabled still defaults to true, an install that never
+	// saved Global Settings gets its built-in values, copy on, written down
+	// before the default changes (Sync sets the new one). A fresh install
+	// creates the column defaulting to false and skips this.
+	"global_settings.access_log_enabled default false (#409)": func(ctx context.Context, db *DB, block []mysqlschema.DataStatement) (func(context.Context) error, error) {
+		def, found, err := db.mysqlColumnDefault(ctx, "global_settings", "access_log_enabled")
+		if err != nil || !found || !def.Valid || def.String != "1" {
+			return nil, err
+		}
+		return nil, db.execBlock(ctx, block)
+	},
+}
+
+// mysqlDataStep is a MySQL data upgrade's part that runs after Sync.
+type mysqlDataStep struct {
+	desc string
+	run  func(context.Context) error
+}
+
+// prepareMySQLDataUpgrades runs the MySQL forms of the DO-block data upgrades
+// in upgrade-list order and returns the steps they leave for after Sync. A
+// form that fails is recorded like a failed upgrade statement; the boot goes
+// on.
+func (db *DB) prepareMySQLDataUpgrades(ctx context.Context, schema *mysqlschema.Schema) []mysqlDataStep {
+	var steps []mysqlDataStep
+	for _, u := range postgresUpgrades() {
+		form, ok := mysqlDataUpgrades[u.desc]
+		if !ok {
+			continue
+		}
+		after, err := form(ctx, db, schema.BlockData(u.desc))
+		if err != nil {
+			log.Printf("Warning: upgrade %q failed: %v", u.desc, err)
+			db.RecordMigrationFailure(u.desc, err)
+			continue
+		}
+		if after != nil {
+			steps = append(steps, mysqlDataStep{desc: u.desc, run: after})
+		}
+	}
+	return steps
+}
+
+// execBlock runs a DO block's data statements in one transaction, as the
+// block runs on PostgreSQL.
+func (db *DB) execBlock(ctx context.Context, block []mysqlschema.DataStatement) error {
+	if len(block) == 0 {
+		return errors.New("the upgrade has no data statements to run")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, d := range block {
+		if _, err := tx.ExecContext(ctx, d.SQL); err != nil {
+			return fmt.Errorf("%w (statement: %s)", err, truncateSQL(d.SQL))
+		}
+	}
+	return tx.Commit()
+}
+
+// mysqlColumnDefault returns a column's default as information_schema
+// reports it, and whether the column exists.
+func (db *DB) mysqlColumnDefault(ctx context.Context, table, column string) (sql.NullString, bool, error) {
+	var def sql.NullString
+	err := db.QueryRowContext(ctx, dialect.Raw(
+		"SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?"),
+		table, column).Scan(&def)
+	if errors.Is(err, sql.ErrNoRows) {
+		return def, false, nil
+	}
+	return def, err == nil, err
 }
 
 // overlyBroadExploitRules are the three system rules ExploitRulesAutoDisableSQL

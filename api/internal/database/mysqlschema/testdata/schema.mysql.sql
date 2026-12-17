@@ -15,17 +15,23 @@
 -- DO block [logs_unified view rebuild]
 --     left out 2 dynamic EXECUTE (TimescaleDB chunks/partitions/legacy view)
 -- DO block [redact URL-borne credentials left in certificate and notification errors]
---     left out 8 data statement(s), a repair of PostgreSQL install history (UPDATE public.certificates SET error_message = regexp_replace(error_message, shapes, kept,...)
+--     left out 8 data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (UPDATE public.certificates SET error_message = regexp_replace(error_message, shapes, kept,...)
 -- DO block [compress logs after 1 day (one-shot; only installs still on the 7-day default)]
---     left out 1 data statement(s), a repair of PostgreSQL install history (INSERT INTO schema_migrations(version) VALUES('logs_compress_after_1d_v1') ON CONFLICT DO ...)
+--     left out 1 data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (INSERT INTO schema_migrations(version) VALUES('logs_compress_after_1d_v1') ON CONFLICT DO ...)
 -- DO block [raw logs: retention in days takes over from the rotated-file count]
---     left out 2 data statement(s), a repair of PostgreSQL install history (UPDATE public.system_settings SET raw_log_retention_days = GREATEST(raw_log_retention_days...)
+--     left out 2 data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (UPDATE public.system_settings SET raw_log_retention_days = GREATEST(raw_log_retention_days...)
+-- DO block [disable CRS 941310 globally by default, once]
+--     left out 2 data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (INSERT INTO public.global_waf_rule_exclusions(rule_id, rule_category, rule_description, re...)
+-- DO block (applied: ALTER TABLE public.fail2ban_configs ADD COLUMN use_global boolean DEFAULT false NOT NULL) [001_init.sql]
+--     left out 1 data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (UPDATE public.fail2ban_configs SET use_global = true WHERE max_retries = 5 AND find_time =...)
+-- DO block (applied: ALTER TABLE public.global_settings ALTER COLUMN access_log_enabled SET DEFAULT false) [001_init.sql]
+--     left out 1 data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (INSERT INTO public.global_settings(id, keepalive_timeout, client_header_buffer_size, large...)
 -- DO block (applied: ALTER TABLE public.logs_partitioned ALTER COLUMN body_bytes_sent TYPE BIGINT) [001_init.sql]
 --     left out 3 dynamic EXECUTE (TimescaleDB chunks/partitions/legacy view)
 -- DO block (applied: ALTER TABLE public.logs_partitioned ALTER COLUMN rule_id TYPE BIGINT) [001_init.sql]
 --     left out 3 dynamic EXECUTE (TimescaleDB chunks/partitions/legacy view)
 -- DO block (applied: ALTER TABLE public.proxy_hosts ADD CONSTRAINT proxy_hosts_access_list_id_fkey FOREIGN KEY(...) [v1.3.31: proxy_hosts_access_list_id_fkey]
---     left out 1 data statement(s), a repair of PostgreSQL install history (UPDATE public.proxy_hosts SET access_list_id = NULL WHERE access_list_id IS NOT NULL AND a...)
+--     left out 1 data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (UPDATE public.proxy_hosts SET access_list_id = NULL WHERE access_list_id IS NOT NULL AND a...)
 -- extension pg_trgm [001_init.sql]
 --     PostgreSQL extension: UUID() and the MySQL schema need none
 -- extension uuid-ossp [001_init.sql]
@@ -105,6 +111,33 @@
 -- user_identities.subject: text -> VARCHAR(732) (unique/primary key column)
 -- users.idx_users_totp_enabled: partial-index predicate dropped (the index covers every row)
 -- waf_rule_exclusions.scope_value: text -> VARCHAR(715) (unique/primary key column)
+
+-- ---------------------------------------------------------------------------
+-- Defaults an upgrade set, which Sync also brings existing tables in step with
+-- ---------------------------------------------------------------------------
+-- fail2ban_configs.fail_codes
+-- global_settings.worker_connections
+-- global_settings.keepalive_timeout
+-- global_settings.keepalive_requests
+-- global_settings.client_header_buffer_size
+-- global_settings.large_client_header_buffers
+-- global_settings.client_body_timeout
+-- global_settings.client_header_timeout
+-- global_settings.send_timeout
+-- global_settings.proxy_connect_timeout
+-- global_settings.proxy_send_timeout
+-- global_settings.proxy_read_timeout
+-- global_settings.gzip_min_length
+-- global_settings.ssl_ciphers
+-- global_settings.access_log_enabled
+-- global_settings.resolver
+-- global_settings.brotli_enabled
+-- global_settings.limit_conn_per_ip
+-- global_settings.limit_req_rate
+-- global_settings.limit_req_burst
+-- system_settings.raw_log_enabled
+-- system_settings.system_logs_levels
+-- system_settings.system_logs_stdout_excluded
 
 CREATE TABLE IF NOT EXISTS `access_list_auth_users` (
     `id` CHAR(36) NOT NULL DEFAULT (UUID()),
@@ -592,10 +625,11 @@ CREATE TABLE IF NOT EXISTS `fail2ban_configs` (
     `max_retries` INT DEFAULT 5,
     `find_time` INT DEFAULT 600,
     `ban_time` INT DEFAULT 3600,
-    `fail_codes` VARCHAR(100) DEFAULT '401,403,404',
+    `fail_codes` VARCHAR(100) DEFAULT '403',
     `action` VARCHAR(20) DEFAULT 'block',
     `created_at` DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
     `updated_at` DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
+    `use_global` BOOLEAN NOT NULL DEFAULT FALSE,
     PRIMARY KEY (`id`),
     UNIQUE KEY `fail2ban_configs_proxy_host_id_key` (`proxy_host_id`),
     KEY `idx_fail2ban_configs_proxy_host` (`proxy_host_id`)
@@ -741,6 +775,8 @@ CREATE TABLE IF NOT EXISTS `global_fail2ban` (
     `fail_codes` VARCHAR(100) NOT NULL DEFAULT '400,444',
     `action` VARCHAR(20) NOT NULL DEFAULT 'log',
     `ignore_private_ips` BOOLEAN NOT NULL DEFAULT FALSE,
+    `no_proxy_confirmed` BOOLEAN NOT NULL DEFAULT FALSE,
+    `count_binary_requests` BOOLEAN NOT NULL DEFAULT FALSE,
     `created_at` DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
     `updated_at` DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6),
     UNIQUE KEY `idx_global_fail2ban_singleton` (((1)))
@@ -807,30 +843,30 @@ CREATE TABLE IF NOT EXISTS `global_settings` (
     `sendfile` BOOLEAN NOT NULL DEFAULT TRUE,
     `tcp_nopush` BOOLEAN NOT NULL DEFAULT TRUE,
     `tcp_nodelay` BOOLEAN NOT NULL DEFAULT TRUE,
-    `keepalive_timeout` INT NOT NULL DEFAULT 30,
+    `keepalive_timeout` INT NOT NULL DEFAULT 65,
     `keepalive_requests` INT NOT NULL DEFAULT 1000,
     `types_hash_max_size` INT NOT NULL DEFAULT 2048,
     `server_tokens` BOOLEAN NOT NULL DEFAULT FALSE,
     `client_body_buffer_size` VARCHAR(20) NOT NULL DEFAULT '16k',
-    `client_header_buffer_size` VARCHAR(20) NOT NULL DEFAULT '4k',
+    `client_header_buffer_size` VARCHAR(20) NOT NULL DEFAULT '1k',
     `client_max_body_size` VARCHAR(20) NOT NULL DEFAULT '100m',
-    `large_client_header_buffers` VARCHAR(20) NOT NULL DEFAULT '4 16k',
-    `client_body_timeout` INT NOT NULL DEFAULT 60,
-    `client_header_timeout` INT NOT NULL DEFAULT 60,
-    `send_timeout` INT NOT NULL DEFAULT 60,
-    `proxy_connect_timeout` INT NOT NULL DEFAULT 60,
-    `proxy_send_timeout` INT NOT NULL DEFAULT 60,
-    `proxy_read_timeout` INT NOT NULL DEFAULT 60,
+    `large_client_header_buffers` VARCHAR(20) NOT NULL DEFAULT '4 8k',
+    `client_body_timeout` INT NOT NULL DEFAULT 90,
+    `client_header_timeout` INT NOT NULL DEFAULT 90,
+    `send_timeout` INT NOT NULL DEFAULT 90,
+    `proxy_connect_timeout` INT NOT NULL DEFAULT 90,
+    `proxy_send_timeout` INT NOT NULL DEFAULT 90,
+    `proxy_read_timeout` INT NOT NULL DEFAULT 90,
     `gzip_enabled` BOOLEAN NOT NULL DEFAULT TRUE,
     `gzip_vary` BOOLEAN NOT NULL DEFAULT TRUE,
     `gzip_proxied` VARCHAR(50) NOT NULL DEFAULT 'any',
     `gzip_comp_level` INT NOT NULL DEFAULT 6,
     `gzip_buffers` VARCHAR(20) NOT NULL DEFAULT '16 8k',
     `gzip_http_version` VARCHAR(10) NOT NULL DEFAULT '1.1',
-    `gzip_min_length` INT NOT NULL DEFAULT 256,
+    `gzip_min_length` INT NOT NULL DEFAULT 1000,
     `gzip_types` TEXT NOT NULL DEFAULT ('text/plain text/css text/xml text/javascript application/json application/javascript application/xml application/xml+rss application/x-javascript image/svg+xml'),
     `ssl_protocols` VARCHAR(100) NOT NULL DEFAULT 'TLSv1.2 TLSv1.3',
-    `ssl_ciphers` TEXT NOT NULL DEFAULT ('ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384'),
+    `ssl_ciphers` TEXT NOT NULL DEFAULT ('ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305'),
     `ssl_prefer_server_ciphers` BOOLEAN NOT NULL DEFAULT TRUE,
     `ssl_session_cache` VARCHAR(50) NOT NULL DEFAULT 'shared:SSL:10m',
     `ssl_session_timeout` VARCHAR(20) NOT NULL DEFAULT '1d',
@@ -838,26 +874,26 @@ CREATE TABLE IF NOT EXISTS `global_settings` (
     `ssl_stapling` BOOLEAN NOT NULL DEFAULT TRUE,
     `ssl_stapling_verify` BOOLEAN NOT NULL DEFAULT TRUE,
     `ssl_ecdh_curve` VARCHAR(255) NOT NULL DEFAULT 'X25519MLKEM768:X25519:secp256r1:secp384r1',
-    `access_log_enabled` BOOLEAN NOT NULL DEFAULT TRUE,
+    `access_log_enabled` BOOLEAN NOT NULL DEFAULT FALSE,
     `access_log_strip_query` BOOLEAN NOT NULL DEFAULT FALSE,
     `error_log_level` VARCHAR(20) NOT NULL DEFAULT 'warn',
-    `resolver` VARCHAR(255) DEFAULT '1.1.1.1 8.8.8.8 valid=300s',
+    `resolver` VARCHAR(255) DEFAULT '8.8.8.8 8.8.4.4 valid=300s',
     `resolver_timeout` VARCHAR(20) DEFAULT '5s',
     `custom_http_config` TEXT DEFAULT (''),
     `custom_stream_config` TEXT DEFAULT (''),
     `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
-    `brotli_enabled` BOOLEAN NOT NULL DEFAULT FALSE,
+    `brotli_enabled` BOOLEAN NOT NULL DEFAULT TRUE,
     `brotli_comp_level` INT NOT NULL DEFAULT 6,
     `brotli_types` TEXT NOT NULL DEFAULT ('text/plain text/css text/xml text/javascript application/json application/javascript application/xml application/xml+rss image/svg+xml'),
     `direct_ip_access_action` VARCHAR(20) DEFAULT 'allow',
     `enable_ipv6` BOOLEAN NOT NULL DEFAULT TRUE,
     `limit_conn_zone_size` VARCHAR(10) DEFAULT '10m',
-    `limit_conn_per_ip` INT DEFAULT 100,
+    `limit_conn_per_ip` INT DEFAULT 200,
     `limit_conn_enabled` BOOLEAN DEFAULT FALSE,
     `limit_req_zone_size` VARCHAR(10) DEFAULT '10m',
-    `limit_req_rate` INT DEFAULT 50,
-    `limit_req_burst` INT DEFAULT 100,
+    `limit_req_rate` INT DEFAULT 100,
+    `limit_req_burst` INT DEFAULT 200,
     `limit_req_enabled` BOOLEAN DEFAULT FALSE,
     `reset_timedout_connection` BOOLEAN DEFAULT TRUE,
     `limit_rate` INT DEFAULT 0,
@@ -1061,6 +1097,12 @@ CREATE TABLE IF NOT EXISTS `logs_partitioned` (
     KEY `idx_logs_part_block_reason_created` (`created_at` DESC, `block_reason`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
 
+CREATE TABLE IF NOT EXISTS `maintenance_page` (
+    `html` TEXT NOT NULL,
+    `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    UNIQUE KEY `idx_maintenance_page_singleton` (((1)))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
 CREATE TABLE IF NOT EXISTS `notification_channels` (
     `id` CHAR(36) NOT NULL DEFAULT (UUID()),
     `name` VARCHAR(64) NOT NULL,
@@ -1119,6 +1161,14 @@ CREATE TABLE IF NOT EXISTS `proxy_host_log_rules` (
     `skip_methods` TEXT NOT NULL DEFAULT ('{}'),
     `skip_paths` TEXT NOT NULL DEFAULT ('{}'),
     `created_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+    PRIMARY KEY (`proxy_host_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
+
+CREATE TABLE IF NOT EXISTS `proxy_host_maintenance` (
+    `proxy_host_id` CHAR(36) NOT NULL,
+    `enabled` BOOLEAN NOT NULL DEFAULT FALSE,
+    `html` TEXT NOT NULL DEFAULT (''),
     `updated_at` DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
     PRIMARY KEY (`proxy_host_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin;
@@ -1793,6 +1843,8 @@ ALTER TABLE `notification_outbox` ADD CONSTRAINT `notification_outbox_channel_id
 
 ALTER TABLE `proxy_host_log_rules` ADD CONSTRAINT `proxy_host_log_rules_proxy_host_id_fkey` FOREIGN KEY (`proxy_host_id`) REFERENCES `proxy_hosts` (`id`) ON DELETE CASCADE;
 
+ALTER TABLE `proxy_host_maintenance` ADD CONSTRAINT `proxy_host_maintenance_proxy_host_id_fkey` FOREIGN KEY (`proxy_host_id`) REFERENCES `proxy_hosts` (`id`) ON DELETE CASCADE;
+
 ALTER TABLE `proxy_hosts` ADD CONSTRAINT `proxy_hosts_certificate_id_fkey` FOREIGN KEY (`certificate_id`) REFERENCES `certificates` (`id`) ON DELETE SET NULL;
 
 ALTER TABLE `proxy_hosts` ADD CONSTRAINT `proxy_hosts_ddns_provider_id_fkey` FOREIGN KEY (`ddns_provider_id`) REFERENCES `dns_providers` (`id`) ON DELETE SET NULL;
@@ -1837,5 +1889,5 @@ ALTER TABLE `waf_rule_snapshots` ADD CONSTRAINT `waf_rule_snapshots_proxy_host_i
 
 CREATE OR REPLACE VIEW `logs_unified` AS SELECT `id`, `log_type`, `timestamp`, `host`, `client_ip`, `geo_country`, `geo_country_code`, `geo_city`, `geo_asn`, `geo_org`, `request_method`, `request_uri`, `request_protocol`, `status_code`, `body_bytes_sent`, `request_time`, `upstream_response_time`, `http_referer`, `http_user_agent`, `http_x_forwarded_for`, `severity`, `error_message`, `rule_id`, `rule_message`, `rule_severity`, `rule_data`, `attack_type`, `action_taken`, `block_reason`, `bot_category`, `proxy_host_id`, `raw_log`, `created_at`, `upstream_addr`, `upstream_status` FROM `logs_partitioned`;
 
--- 7 data statement(s) from 001_init.sql and 14 from the upgrade list run
+-- 9 data statement(s) from 001_init.sql and 16 from the upgrade list run
 -- through the translating driver after the DDL (see database/migration_mysql.go).

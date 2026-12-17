@@ -1,6 +1,7 @@
 package integration
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -215,6 +216,137 @@ func TestMySQLPartialIndexUpsertReturning(t *testing.T) {
 	}
 	if n != 3 {
 		t.Fatalf("%d dns_providers rows, want 3", n)
+	}
+}
+
+// TestMySQLUpgradeCarriesInstallsForward boots a database shaped like a
+// MySQL install of v2.70, the release before the upgrades below, and checks
+// that each reaches it as it reaches a PostgreSQL install: the DO-block data
+// upgrades (MySQL forms in database.mysqlDataUpgrades) and the defaults the
+// upgrade list changed. A later boot must keep what the operator did since.
+func TestMySQLUpgradeCarriesInstallsForward(t *testing.T) {
+	db := freshMySQL(t)
+	if err := db.RunMigrations(); err != nil {
+		t.Fatalf("RunMigrations: %v", err)
+	}
+	u, _ := url.Parse(mysqlTestURL(t))
+	raw := rawMySQL(t, mysqlTestURL(t), strings.TrimPrefix(u.Path, "/"))
+	exec := func(q string) {
+		t.Helper()
+		if _, err := raw.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	const host1, host2 = "11111111-1111-1111-1111-111111111111", "22222222-2222-2222-2222-222222222222"
+
+	// What v2.70 left: no CRS 941310 exclusion, no use_global, the old
+	// global_settings defaults, and Global Settings never saved.
+	for _, q := range []string{
+		"DELETE FROM `global_waf_rule_exclusions` WHERE `rule_id` = '941310'",
+		"DELETE FROM `schema_migrations` WHERE `version` = 'crs_941310_default_off_v1'",
+		"ALTER TABLE `fail2ban_configs` DROP COLUMN `use_global`",
+		"ALTER TABLE `fail2ban_configs` ALTER COLUMN `fail_codes` SET DEFAULT '401,403,404'",
+		"DELETE FROM `global_settings`",
+		"ALTER TABLE `global_settings` ALTER COLUMN `access_log_enabled` SET DEFAULT TRUE, ALTER COLUMN `keepalive_timeout` SET DEFAULT 30, ALTER COLUMN `brotli_enabled` SET DEFAULT FALSE",
+		"INSERT INTO `proxy_hosts` (`id`, `domain_names`, `forward_scheme`, `forward_host`, `forward_port`) VALUES ('" + host1 + "', '{\"a.example\"}', 'http', 'a', 80), ('" + host2 + "', '{\"b.example\"}', 'http', 'b', 80)",
+		// Host 1 at the starting values, host 2 set to its own.
+		"INSERT INTO `fail2ban_configs` (`proxy_host_id`, `max_retries`, `find_time`, `ban_time`) VALUES ('" + host1 + "', 5, 600, 3600), ('" + host2 + "', 3, 600, 3600)",
+	} {
+		exec(q)
+	}
+
+	boot := func() {
+		t.Helper()
+		next, err := database.New(mysqlTestURL(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer next.Close()
+		if err := next.RunMigrations(); err != nil {
+			t.Fatalf("RunMigrations: %v", err)
+		}
+		if n, last := next.MigrationHealth(); n > 0 {
+			t.Fatalf("%d migration statement(s) failed; last: %s", n, last)
+		}
+	}
+	count := func(q string) int {
+		t.Helper()
+		var n int
+		if err := raw.QueryRow(q).Scan(&n); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return n
+	}
+	str := func(q string) string {
+		t.Helper()
+		var s sql.NullString
+		if err := raw.QueryRow(q).Scan(&s); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+		return s.String
+	}
+	columnDefault := func(table, col string) string {
+		return str("SELECT COLUMN_DEFAULT FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = '" + table + "' AND COLUMN_NAME = '" + col + "'")
+	}
+
+	boot()
+
+	// Through NPG's own sessions (ANSI_QUOTES, NO_BACKSLASH_ESCAPES), the
+	// schema now reads as current: nothing to apply, no drift.
+	schema, err := database.MySQLSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := schema.Sync(context.Background(), db.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.Executed) > 0 || len(report.Failed) > 0 || len(report.Drift) > 0 {
+		t.Errorf("Sync after the upgrade was not a no-op:\nexecuted: %v\nfailed: %v\ndrift: %v", report.Executed, report.Failed, report.Drift)
+	}
+
+	if n := count("SELECT COUNT(*) FROM `global_waf_rule_exclusions` WHERE `rule_id` = '941310' AND `disabled_by` = 'system'"); n != 1 {
+		t.Errorf("CRS 941310 exclusions: %d, want 1", n)
+	}
+	if n := count("SELECT COUNT(*) FROM `schema_migrations` WHERE `version` = 'crs_941310_default_off_v1'"); n != 1 {
+		t.Errorf("crs_941310_default_off_v1 marker: %d, want 1", n)
+	}
+	if n := count("SELECT COUNT(*) FROM `fail2ban_configs` WHERE `proxy_host_id` = '" + host1 + "' AND `use_global`"); n != 1 {
+		t.Error("the host at the starting values does not follow the global Fail2ban settings")
+	}
+	if n := count("SELECT COUNT(*) FROM `fail2ban_configs` WHERE `proxy_host_id` = '" + host2 + "' AND NOT `use_global`"); n != 1 {
+		t.Error("the host with its own values was switched to the global Fail2ban settings")
+	}
+	// The built-in values, access log copy on, written down before the
+	// default changed.
+	if got := str("SELECT CONCAT(`access_log_enabled`, ' ', `keepalive_timeout`, ' ', `brotli_enabled`, ' ', `large_client_header_buffers`) FROM `global_settings`"); got != "1 65 1 4 8k" {
+		t.Errorf("global_settings row = %q, want the built-in values with access_log_enabled 1: \"1 65 1 4 8k\"", got)
+	}
+	for _, c := range []struct{ table, col, want string }{
+		{"global_settings", "access_log_enabled", "0"},
+		{"global_settings", "keepalive_timeout", "65"},
+		{"global_settings", "brotli_enabled", "1"},
+		{"fail2ban_configs", "fail_codes", "403"},
+	} {
+		if got := columnDefault(c.table, c.col); got != c.want {
+			t.Errorf("%s.%s default = %q, want %q", c.table, c.col, got, c.want)
+		}
+	}
+
+	// What the operator does next stays: 941310 back on, host 2 back on its
+	// own values, Global Settings saved with the copy off.
+	exec("DELETE FROM `global_waf_rule_exclusions` WHERE `rule_id` = '941310'")
+	exec("UPDATE `fail2ban_configs` SET `use_global` = FALSE")
+	exec("UPDATE `global_settings` SET `access_log_enabled` = FALSE")
+	boot()
+	if n := count("SELECT COUNT(*) FROM `global_waf_rule_exclusions` WHERE `rule_id` = '941310'"); n != 0 {
+		t.Error("a later boot turned CRS 941310 off again")
+	}
+	if n := count("SELECT COUNT(*) FROM `fail2ban_configs` WHERE `use_global`"); n != 0 {
+		t.Error("a later boot switched hosts to the global Fail2ban settings again")
+	}
+	if got := str("SELECT CONCAT(COUNT(*), ' ', MAX(`access_log_enabled`)) FROM `global_settings`"); got != "1 0" {
+		t.Errorf("global_settings after a later boot = %q, want one row with the copy off", got)
 	}
 }
 

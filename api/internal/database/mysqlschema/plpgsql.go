@@ -16,9 +16,12 @@ import (
 // how a column is widened, and both arrive at the same type.
 //
 // Left out, and recorded: dynamic SQL (EXECUTE, which only ever targets
-// TimescaleDB chunks, partitions and the legacy log view) and DML, which in a
-// DO block is always a one-shot repair of rows a PostgreSQL install
-// accumulated before a fix; a MySQL install never had them.
+// TimescaleDB chunks, partitions and the legacy log view) and DML. Up to
+// MySQL support, DML in a DO block was always a one-shot repair of rows a
+// PostgreSQL install accumulated before a fix, which a MySQL install never
+// had. Later blocks can seed rows or carry existing installs forward, on
+// MySQL too, under a guard that reads PostgreSQL catalogs; their statements
+// are kept (BlockData) for the MySQL runner to apply under its own guard.
 func (s *Schema) doBlock(c *cursor) error {
 	var body string
 	for _, t := range c.toks {
@@ -60,6 +63,8 @@ func (s *Schema) doBlock(c *cursor) error {
 			if firstDML == "" {
 				firstDML = snippet(p)
 			}
+			s.blockData[s.source] = append(s.blockData[s.source],
+				DataStatement{Source: s.source, SQL: normaliseData(joinTokens(p))})
 		case head == "ALTER", head == "CREATE", head == "DROP", head == "COMMENT":
 			if err := s.applyDDL(p); err != nil {
 				return fmt.Errorf("DO block: %w", err)
@@ -80,7 +85,7 @@ func (s *Schema) doBlock(c *cursor) error {
 		left = append(left, fmt.Sprintf("%d dynamic EXECUTE (TimescaleDB chunks/partitions/legacy view)", dynamic))
 	}
 	if dml > 0 {
-		left = append(left, fmt.Sprintf("%d data statement(s), a repair of PostgreSQL install history (%s)", dml, firstDML))
+		left = append(left, fmt.Sprintf("%d data statement(s) under a PostgreSQL guard, run on MySQL only where database/migration_mysql.go gives the guard a MySQL form (%s)", dml, firstDML))
 	}
 	if len(left) > 0 {
 		obj := "DO block"

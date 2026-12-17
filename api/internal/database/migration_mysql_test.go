@@ -21,6 +21,47 @@ func TestMySQLBaselineUpgradeExists(t *testing.T) {
 	t.Fatalf("mysqlBaselineUpgrade %q is not an entry of postgresUpgrades()", mysqlBaselineUpgrade)
 }
 
+// TestMySQLDataUpgradesCovered holds mysqlDataUpgrades to the upgrade list.
+// An entry after the baseline that keeps data statements in a DO block needs a
+// MySQL form — MySQLSchema runs none of them — and the statements the form
+// runs must still be there; a form whose entry was renamed or removed is
+// dead.
+func TestMySQLDataUpgradesCovered(t *testing.T) {
+	schema, err := MySQLSchema()
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := mysqlBaselineUpgrades()
+	if baseline == nil {
+		t.Fatal("no baseline")
+	}
+	after := map[string]bool{}
+	for _, u := range postgresUpgrades() {
+		if !baseline[u.desc] {
+			after[u.desc] = true
+		}
+	}
+	for _, source := range schema.BlockDataSources() {
+		if after[source] && mysqlDataUpgrades[source] == nil {
+			t.Errorf("upgrade %q has data statements in a DO block, which MySQL does not run as written: add its MySQL form to mysqlDataUpgrades.\nstatements:\n%v",
+				source, schema.BlockData(source))
+		}
+	}
+	for desc := range mysqlDataUpgrades {
+		if !after[desc] {
+			t.Errorf("mysqlDataUpgrades[%q] is not an upgrade after the baseline", desc)
+		} else if len(schema.BlockData(desc)) == 0 {
+			t.Errorf("mysqlDataUpgrades[%q]: the upgrade has no DO-block data statements left", desc)
+		}
+	}
+
+	// The 941310 form reads the marker the block writes.
+	block := schema.BlockData("disable CRS 941310 globally by default, once")
+	if len(block) != 2 || !strings.Contains(block[1].SQL, "'crs_941310_default_off_v1'") {
+		t.Errorf("the CRS 941310 block changed; check its MySQL form: %v", block)
+	}
+}
+
 // TestMySQLMigrations runs RunMigrations against a real MySQL server, twice:
 // a fresh database must come up whole with its seed rows, and the second boot
 // must change nothing and record no failure. NPG_MYSQL_MIGRATION_URL is a

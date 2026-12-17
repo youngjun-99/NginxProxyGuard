@@ -168,6 +168,94 @@ func TestSyncRepairsAPartialDatabase(t *testing.T) {
 	}
 }
 
+// TestSyncBringsUpgradeDefaultsInStep covers an install whose tables carry
+// the defaults of an older release: the ones an upgrade-list statement
+// changed since — a literal, a boolean and a TEXT expression default — are
+// set to the schema's, defaults no upgrade touched are left alone, and the
+// next Sync has nothing to do.
+func TestSyncBringsUpgradeDefaultsInStep(t *testing.T) {
+	db := openEmptyDatabase(t)
+	ctx := context.Background()
+	schema, err := database.MySQLSchema()
+	if err != nil {
+		t.Fatalf("MySQLSchema: %v", err)
+	}
+	if report, err := schema.Sync(ctx, db); err != nil || report.Err() != nil {
+		t.Fatalf("Sync: %v %v", err, report.Err())
+	}
+
+	// What v2.70 created; access_log_enabled TRUE is #409's old default.
+	for _, stmt := range []string{
+		"ALTER TABLE `global_settings` ALTER COLUMN `keepalive_timeout` SET DEFAULT 30, ALTER COLUMN `access_log_enabled` SET DEFAULT TRUE, ALTER COLUMN `large_client_header_buffers` SET DEFAULT '4 16k'",
+		"ALTER TABLE `global_settings` MODIFY COLUMN `ssl_ciphers` TEXT NOT NULL DEFAULT ('ECDHE-ECDSA-AES128-GCM-SHA256')",
+		"ALTER TABLE `fail2ban_configs` ALTER COLUMN `fail_codes` SET DEFAULT '401,403,404'",
+		// No upgrade decides this one: an operator's change stays.
+		"ALTER TABLE `global_settings` ALTER COLUMN `gzip_comp_level` SET DEFAULT 4",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	report, err := schema.Sync(ctx, db)
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := report.Err(); err != nil {
+		t.Fatalf("Sync refused: %v", err)
+	}
+	if len(report.Executed) != 5 || len(report.Drift) > 0 {
+		t.Errorf("Sync ran %d statement(s), want 5, drift %v:\n%s", len(report.Executed), report.Drift, strings.Join(report.Executed, "\n"))
+	}
+
+	defaults := map[string]string{}
+	rows, err := db.Query("SELECT CONCAT(TABLE_NAME, '.', COLUMN_NAME), COALESCE(COLUMN_DEFAULT, 'NULL') FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('global_settings', 'fail2ban_configs')")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var col, def string
+		if err := rows.Scan(&col, &def); err != nil {
+			t.Fatal(err)
+		}
+		defaults[col] = def
+	}
+	rows.Close()
+	for col, want := range map[string]string{
+		"global_settings.keepalive_timeout":           "65",
+		"global_settings.access_log_enabled":          "0",
+		"global_settings.large_client_header_buffers": "4 8k",
+		"global_settings.gzip_comp_level":             "4",
+		"fail2ban_configs.fail_codes":                 "403",
+	} {
+		if defaults[col] != want {
+			t.Errorf("%s default = %q, want %q", col, defaults[col], want)
+		}
+	}
+	// information_schema hides TEXT expression defaults before MySQL 8.0.2x.
+	var table, create string
+	if err := db.QueryRow("SHOW CREATE TABLE `global_settings`").Scan(&table, &create); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	for _, line := range strings.Split(create, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "`ssl_ciphers`") {
+			got = line
+		}
+	}
+	if !strings.Contains(got, "CHACHA20-POLY1305") {
+		t.Errorf("global_settings.ssl_ciphers default = %q, want the current cipher list", got)
+	}
+
+	again, err := schema.Sync(ctx, db)
+	if err != nil {
+		t.Fatalf("second Sync: %v", err)
+	}
+	if len(again.Executed) > 0 || len(again.Failed) > 0 || len(again.Drift) > 0 {
+		t.Fatalf("second Sync was not a no-op:\nexecuted: %v\nfailed: %v\ndrift: %v", again.Executed, again.Failed, again.Drift)
+	}
+}
+
 // TestSchemaBehaviour checks the translations that carry a guarantee rather
 // than a shape: partial unique indexes, singletons, case-sensitive keys,
 // updated_at stamping, and the lib/pq array defaults.

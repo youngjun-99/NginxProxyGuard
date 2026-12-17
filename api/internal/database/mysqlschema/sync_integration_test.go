@@ -173,6 +173,70 @@ func TestSyncRepairsAPartialDatabase(t *testing.T) {
 // changed since — a literal, a boolean and a TEXT expression default — are
 // set to the schema's, defaults no upgrade touched are left alone, and the
 // next Sync has nothing to do.
+// TestSyncWidensArrayColumns: arrays were held in TEXT, whose 64 KB a cloud
+// provider's IP ranges outgrow; Sync widens such a column to MEDIUMTEXT, and
+// leaves one whose nullability differs from the schema alone.
+func TestSyncWidensArrayColumns(t *testing.T) {
+	db := openEmptyDatabase(t)
+	ctx := context.Background()
+	schema, err := database.MySQLSchema()
+	if err != nil {
+		t.Fatalf("MySQLSchema: %v", err)
+	}
+	if report, err := schema.Sync(ctx, db); err != nil || report.Err() != nil {
+		t.Fatalf("Sync: %v %v", err, report.Err())
+	}
+	for _, stmt := range []string{
+		"ALTER TABLE `cloud_providers` MODIFY COLUMN `ip_ranges` TEXT NOT NULL DEFAULT ('{}')",
+		"ALTER TABLE `proxy_hosts` MODIFY COLUMN `tags` TEXT NOT NULL DEFAULT ('{}')",
+		// Nullable here, NOT NULL in the schema: MODIFY would change more
+		// than the type, so this one is drift.
+		"ALTER TABLE `certificates` MODIFY COLUMN `domain_names` TEXT",
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+
+	report, err := schema.Sync(ctx, db)
+	if err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	if err := report.Err(); err != nil {
+		t.Fatalf("Sync refused: %v", err)
+	}
+	if len(report.Executed) != 2 {
+		t.Errorf("executed %d statements, want the 2 widenings: %q", len(report.Executed), report.Executed)
+	}
+	if len(report.Drift) != 1 || !strings.Contains(report.Drift[0], "certificates.domain_names is text") {
+		t.Errorf("drift %q, want certificates.domain_names only", report.Drift)
+	}
+	for table, col := range map[string]string{"cloud_providers": "ip_ranges", "proxy_hosts": "tags", "certificates": "domain_names"} {
+		var typ string
+		if err := db.QueryRow("SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?", table, col).Scan(&typ); err != nil {
+			t.Fatal(err)
+		}
+		want := "mediumtext"
+		if table == "certificates" {
+			want = "text"
+		}
+		if typ != want {
+			t.Errorf("%s.%s is %s, want %s", table, col, typ, want)
+		}
+	}
+
+	// What TEXT could not hold.
+	big := "{" + strings.TrimSuffix(strings.Repeat(`"203.0.113.0/24",`, 6000), ",") + "}"
+	if _, err := db.Exec("INSERT INTO `cloud_providers` (`name`, `slug`, `region`, `ip_ranges`) VALUES ('Big', 'big', 'global', ?)", big); err != nil {
+		t.Fatalf("storing %d bytes of IP ranges: %v", len(big), err)
+	}
+
+	report, err = schema.Sync(ctx, db)
+	if err != nil || report.Err() != nil || len(report.Executed) != 0 {
+		t.Fatalf("second Sync should change nothing: executed %q, err %v %v", report.Executed, err, report.Err())
+	}
+}
+
 func TestSyncBringsUpgradeDefaultsInStep(t *testing.T) {
 	db := openEmptyDatabase(t)
 	ctx := context.Background()

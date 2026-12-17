@@ -58,12 +58,13 @@ type liveSchema struct {
 //
 // It adds missing tables (whole, with their keys and checks), missing
 // columns, indexes, checks and foreign keys, and views whose column list
-// changed. The one change it makes to an existing column is its default, and
-// only where an upgrade-list ALTER COLUMN SET/DROP DEFAULT decided it: those
-// run on every PostgreSQL boot, so existing installs take the new default
-// there too. It never drops, retypes or otherwise rewrites an existing
-// object — a schema change that needs that is a migration of its own — and
-// reports such differences as drift. Every statement runs on its own, so one
+// changed. It changes an existing column in two cases only: its default,
+// where an upgrade-list ALTER COLUMN SET/DROP DEFAULT decided it (those run
+// on every PostgreSQL boot, so existing installs take the new default there
+// too), and a TEXT column the schema holds in MEDIUMTEXT, which it widens
+// (arrays were held in TEXT before). It never drops, narrows or otherwise
+// rewrites an existing object — a schema change that needs that is a
+// migration of its own — and reports such differences as drift. Every statement runs on its own, so one
 // the server refuses does not stop the rest; the refusals are in the report.
 // Running it again changes nothing.
 func (s *Schema) Sync(ctx context.Context, db *sql.DB) (*SyncReport, error) {
@@ -94,7 +95,16 @@ func (s *Schema) Sync(ctx context.Context, db *sql.DB) (*SyncReport, error) {
 		for i, c := range p.columns {
 			if have, ok := cols[c.name]; ok {
 				want := strings.ToLower(columnTypeOf(c.sql))
-				if !sameType(have, want) {
+				switch {
+				case sameType(have, want):
+				case have == "text" && want == "mediumtext" &&
+					live.defaults[name][c.name].nullable != strings.Contains(c.sql, " NOT NULL"):
+					// Widening keeps every value. MODIFY restates the whole
+					// column, so only while its nullability is the schema's.
+					if exec(fmt.Sprintf("ALTER TABLE %s MODIFY COLUMN %s", quoteIdent(name), c.sql)) {
+						cols[c.name] = want
+					}
+				default:
 					report.Drift = append(report.Drift, fmt.Sprintf("%s.%s is %s, the schema says %s", name, c.name, have, want))
 				}
 				continue
@@ -312,6 +322,8 @@ func sameType(have, want string) bool {
 		return have == "bigint" || have == "bigint(20)"
 	case "smallint":
 		return have == "smallint" || have == "smallint(6)"
+	case "mediumtext":
+		return have == "longtext" // wider still
 	}
 	return false
 }

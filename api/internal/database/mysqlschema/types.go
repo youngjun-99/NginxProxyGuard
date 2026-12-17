@@ -27,7 +27,9 @@ type mysqlType struct {
 	bytes int  // key bytes; 0 for types that cannot be indexed whole
 	text  bool // TEXT: needs a prefix in an index, or sizing in a unique key
 	json  bool // not indexable at all
-	array bool // lib/pq array literal held in TEXT
+	// array: a lib/pq array literal, held in MEDIUMTEXT. TEXT holds 64 KB,
+	// less than a cloud provider's IP range list ({"a/24","b/24",...}).
+	array bool
 	// exprDefault: MySQL accepts a default on this type only in expression
 	// form, DEFAULT ('...').
 	exprDefault bool
@@ -48,7 +50,7 @@ var (
 // translator relies on; see the package comment of internal/database/dialect.
 func baseType(pg string, enums map[string]bool) (mysqlType, error) {
 	if strings.HasSuffix(pg, "[]") {
-		return mysqlType{sql: "TEXT", text: true, array: true, exprDefault: true}, nil
+		return mysqlType{sql: "MEDIUMTEXT", text: true, array: true, exprDefault: true}, nil
 	}
 	if enums[pg] {
 		return mysqlType{sql: "VARCHAR(64)", bytes: 64 * bytesPerChar}, nil

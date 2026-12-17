@@ -255,7 +255,6 @@ var unsupportedFunctions = map[string]string{
 	"array_append":              "array function",
 	"array_prepend":             "array function",
 	"array_cat":                 "array function",
-	"array_to_string":           "array function",
 	"regexp_matches":            "regexp set-returning function",
 	"regexp_split_to_table":     "regexp set-returning function",
 	"regexp_split_to_array":     "regexp function",
@@ -1008,9 +1007,15 @@ func (r *rewriter) likes(items []node, _ ctx) ([]node, error) {
 		end := operandRight(items, i+1)
 		pattern := clone(items[i+1 : end+1])
 		repl := []node{kw("LIKE")}
-		if insensitive {
+		switch {
+		case insensitive:
 			repl = append(repl, paren(pattern...), kw("COLLATE"), kw(caseInsensitiveCollation))
-		} else {
+		case len(pattern) > 1:
+			// '%' || $1 || '%': the operators bind tighter than LIKE on
+			// both engines, but MySQL before 8.0.2x fails to parse the chain
+			// in front of ESCAPE without the parentheses.
+			repl = append(repl, paren(pattern...))
+		default:
 			repl = append(repl, pattern...)
 		}
 		if !(end+1 < len(items) && items[end+1].is("ESCAPE")) {

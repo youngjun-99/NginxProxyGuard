@@ -49,6 +49,7 @@ func TestTranslate(t *testing.T) {
 		{`SELECT * FROM t WHERE name ILIKE $1`, `SELECT * FROM t WHERE name LIKE (?) COLLATE utf8mb4_0900_as_ci ESCAPE '\'`},
 		{`SELECT * FROM t WHERE name ILIKE '%' || $1 || '%' AND x = 1`, `SELECT * FROM t WHERE name LIKE ('%' || ? || '%') COLLATE utf8mb4_0900_as_ci ESCAPE '\' AND x = 1`},
 		{`SELECT * FROM t WHERE name NOT LIKE $1`, `SELECT * FROM t WHERE name NOT LIKE ? ESCAPE '\'`},
+		{`SELECT * FROM t WHERE uri LIKE '%' || $1 || '%' AND x = 1`, `SELECT * FROM t WHERE uri LIKE ('%' || ? || '%') ESCAPE '\' AND x = 1`},
 		{`SELECT * FROM t WHERE host ~ '^a'`, `SELECT * FROM t WHERE REGEXP_LIKE(host, '^a', 'c')`},
 		{`SELECT * FROM t WHERE host !~* $1`, `SELECT * FROM t WHERE NOT REGEXP_LIKE(host, ?, 'i')`},
 		// distinct from, nulls, time zone
@@ -70,6 +71,7 @@ func TestTranslate(t *testing.T) {
 		{`SELECT domain_names[1] FROM t`, `SELECT JSON_UNQUOTE(JSON_EXTRACT(CAST(CONCAT('[', SUBSTRING(domain_names, 2, CHAR_LENGTH(domain_names) - 2), ']') AS JSON), '$[0]')) FROM t`},
 		{`UPDATE t SET tags = ARRAY['a', 'b'], other = '{}'::text[]`, `UPDATE "t" SET tags = '{"a","b"}', other = '{}'`},
 		{`SELECT array_length(cidrs, 1) FROM t`, `SELECT NULLIF(JSON_LENGTH(CAST(CONCAT('[', SUBSTRING(cidrs, 2, CHAR_LENGTH(cidrs) - 2), ']') AS JSON)), 0) FROM t`},
+		{`SELECT id FROM t WHERE array_to_string(names, ' ') ILIKE $1`, `SELECT id FROM t WHERE CASE WHEN names IS NULL THEN NULL ELSE COALESCE((SELECT GROUP_CONCAT(_npg_elem.v ORDER BY _npg_elem.i SEPARATOR ' ') FROM JSON_TABLE(CAST(CONCAT('[', SUBSTRING(names, 2, CHAR_LENGTH(names) - 2), ']') AS JSON), '$[*]' COLUMNS(i FOR ORDINALITY, v TEXT PATH '$')) AS _npg_elem), '') END LIKE (?) COLLATE utf8mb4_0900_as_ci ESCAPE '\'`},
 		{`SELECT string_agg(name, ', ' ORDER BY name) FROM t`, `SELECT GROUP_CONCAT(name ORDER BY name SEPARATOR ', ') FROM t`},
 		{`SELECT array_agg(DISTINCT name) FROM t`, `SELECT CONCAT('{', GROUP_CONCAT(DISTINCT JSON_QUOTE(CAST(name AS CHAR)) SEPARATOR ','), '}') FROM t`},
 		// json
@@ -141,6 +143,8 @@ func TestTranslateRejects(t *testing.T) {
 		`UPDATE t SET n = 1 WHERE EXISTS (SELECT 1 FROM t x WHERE x.id = t.id)`,
 		`UPDATE t SET a = b, b = a`,
 		`SELECT a, b, count(*) FROM t GROUP BY CUBE(a, b)`,
+		`SELECT array_to_string(tags, sep) FROM t`,
+		`SELECT array_to_string(tags, ',', '*') FROM t`,
 	} {
 		_, err := TranslateSQL(q)
 		if err == nil {

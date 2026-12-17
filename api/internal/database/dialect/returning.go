@@ -27,6 +27,10 @@ import (
 //     those keys, and they are read again.
 //   - DELETE: the rows are read and locked first, then deleted by key.
 //
+// A singleton table — no primary key, and a unique index on a constant, as
+// NPG keeps its global settings tables to one row — needs no key: the row a
+// write touched is the table's only row (singletonReturning).
+//
 // Anything else with RETURNING — INSERT ... SELECT, UPDATE ... FROM — is
 // reported as untranslatable rather than guessed at.
 
@@ -34,6 +38,7 @@ type tableMeta struct {
 	pk          []string
 	autoInc     string
 	uuidDefault map[string]bool
+	singleton   bool
 }
 
 var metaCache sync.Map // table name -> *tableMeta
@@ -44,7 +49,7 @@ func (c *conn) tableMeta(ctx context.Context, table string) (*tableMeta, error) 
 	}
 	m := &tableMeta{uuidDefault: map[string]bool{}}
 	rows, err := c.queryRaw(ctx,
-		`SELECT COLUMN_NAME, EXTRA, COALESCE(COLUMN_DEFAULT, '') FROM information_schema.COLUMNS
+		`SELECT COLUMN_NAME, EXTRA, COALESCE(COLUMN_DEFAULT, ''), COLUMN_TYPE FROM information_schema.COLUMNS
 		 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ?`,
 		[]driver.NamedValue{{Ordinal: 1, Value: table}})
 	if err != nil {
@@ -60,6 +65,13 @@ func (c *conn) tableMeta(ctx context.Context, table string) (*tableMeta, error) 
 			m.autoInc = name
 		}
 		if strings.Contains(def, "uuid(") {
+			m.uuidDefault[name] = true
+		}
+		// MySQL before 8.0.2x shows no expression default on a key column,
+		// neither here nor in SHOW CREATE TABLE, though it applies it. A
+		// CHAR(36) column with a hidden generated default is, in NPG's
+		// schema, always DEFAULT (UUID()).
+		if def == "" && strings.Contains(extra, "default_generated") && strings.EqualFold(asString(r[3]), "char(36)") {
 			m.uuidDefault[name] = true
 		}
 	}
@@ -79,10 +91,48 @@ func (c *conn) tableMeta(ctx context.Context, table string) (*tableMeta, error) 
 		m.pk = append(m.pk, asString(r[0]))
 	}
 	if len(m.pk) == 0 {
-		return nil, fmt.Errorf("RETURNING on %s: table has no primary key to read the rows back by", table)
+		if m.singleton, err = c.isSingleton(ctx, table); err != nil {
+			return nil, err
+		}
+		if !m.singleton {
+			return nil, fmt.Errorf("RETURNING on %s: table has no primary key to read the rows back by", table)
+		}
 	}
 	metaCache.Store(table, m)
 	return m, nil
+}
+
+// isSingleton reports whether table has a unique index whose every part is
+// a constant, such as the UNIQUE ((1)) that keeps a table to one row.
+func (c *conn) isSingleton(ctx context.Context, table string) (bool, error) {
+	rows, err := c.queryRaw(ctx,
+		`SELECT INDEX_NAME, COLUMN_NAME, EXPRESSION FROM information_schema.STATISTICS
+		 WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND NON_UNIQUE = 0`,
+		[]driver.NamedValue{{Ordinal: 1, Value: table}})
+	if err != nil {
+		return false, err
+	}
+	_, data, err := readAll(rows, -1)
+	if err != nil {
+		return false, err
+	}
+	constant := map[string]bool{}
+	for _, r := range data {
+		index := asString(r[0])
+		if _, seen := constant[index]; !seen {
+			constant[index] = true
+		}
+		expr := strings.Trim(asString(r[2]), "() ")
+		if r[1] != nil || expr == "" || strings.Trim(expr, "0123456789") != "" {
+			constant[index] = false
+		}
+	}
+	for _, ok := range constant {
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
 }
 
 func (c *conn) indexColumns(ctx context.Context, table, index string) ([]string, error) {
@@ -213,6 +263,9 @@ func (c *conn) returningBody(ctx context.Context, p *Plan, args []driver.NamedVa
 	meta, err := c.tableMeta(ctx, ret.table)
 	if err != nil {
 		return nil, err
+	}
+	if meta.singleton {
+		return c.singletonReturning(ctx, ret, args)
 	}
 	switch ret.kind {
 	case stmtInsert:
@@ -346,25 +399,7 @@ func (c *conn) insertReturning(ctx context.Context, ret *returning, meta *tableM
 		}
 	}
 
-	stmt := clone(ret.head)
-	if len(cols) > 0 {
-		var cl [][]node
-		for _, c := range cols {
-			cl = append(cl, []node{quotedIdent(c)})
-		}
-		stmt = append(stmt, paren(joinTop(cl)...))
-	} else {
-		stmt = append(stmt, paren())
-	}
-	stmt = append(stmt, kw("VALUES"))
-	var tuples [][]node
-	for _, row := range rows {
-		tuples = append(tuples, []node{paren(joinTop(row)...)})
-	}
-	stmt = append(stmt, joinTop(tuples)...)
-	stmt = append(stmt, ret.tail...)
-
-	res, err := c.exec(ctx, stmt, args, ks.synth)
+	res, err := c.exec(ctx, insertStatement(ret, cols, rows), args, ks.synth)
 	if err != nil {
 		return nil, err
 	}
@@ -474,6 +509,116 @@ func (c *conn) insertReturning(ctx context.Context, ret *returning, meta *tableM
 		}
 	}
 	return c.selectBack(ctx, ret, ks.cond(keyCols), args, ks.synth)
+}
+
+// insertStatement is the INSERT of ret with the given columns and rows.
+func insertStatement(ret *returning, cols []string, rows [][][]node) []node {
+	stmt := clone(ret.head)
+	if len(cols) > 0 {
+		var cl [][]node
+		for _, c := range cols {
+			cl = append(cl, []node{quotedIdent(c)})
+		}
+		stmt = append(stmt, paren(joinTop(cl)...))
+	} else {
+		stmt = append(stmt, paren())
+	}
+	stmt = append(stmt, kw("VALUES"))
+	var tuples [][]node
+	for _, row := range rows {
+		tuples = append(tuples, []node{paren(joinTop(row)...)})
+	}
+	stmt = append(stmt, joinTop(tuples)...)
+	return append(stmt, ret.tail...)
+}
+
+// singletonReturning is RETURNING on a singleton table. The table holds at
+// most one row, so whatever a write touched is read back as the whole table:
+// after an INSERT that wrote (or an upsert that updated) a row, and after an
+// UPDATE whose WHERE matched it; a DELETE reads the rows it matches before
+// removing them. A write that touched nothing returns no rows.
+func (c *conn) singletonReturning(ctx context.Context, ret *returning, args []driver.NamedValue) (driver.Rows, error) {
+	whole := []node{kw("TRUE")}
+	none := []node{kw("FALSE")}
+	switch ret.kind {
+	case stmtInsert:
+		if ret.rows == nil {
+			return nil, untranslatable("INSERT ... SELECT ... RETURNING")
+		}
+		cols := ret.columns
+		if cols == nil && !(len(ret.rows) == 1 && len(ret.rows[0]) == 0) {
+			return nil, untranslatable("INSERT ... RETURNING without a column list")
+		}
+		res, err := c.exec(ctx, insertStatement(ret, cols, ret.rows), args, nil)
+		if err != nil {
+			return nil, err
+		}
+		// ON CONFLICT DO NOTHING that skipped the row returns nothing; an
+		// upsert that changed nothing (0 rows affected) still returns its row.
+		if affected, _ := res.RowsAffected(); affected == 0 && ret.ignore {
+			return c.selectBack(ctx, ret, none, args, nil)
+		}
+		return c.selectBack(ctx, ret, whole, args, nil)
+
+	case stmtUpdate:
+		lock := append([]node{kw("SELECT"), num("1"), kw("FROM")}, ret.ref...)
+		if ret.where != nil {
+			lock = append(lock, kw("WHERE"))
+			lock = append(lock, ret.where...)
+		}
+		lock = append(lock, kw("FOR"), kw("UPDATE"))
+		rows, err := c.query(ctx, lock, args, nil)
+		if err != nil {
+			return nil, err
+		}
+		_, matched, err := readAll(rows, -1)
+		if err != nil {
+			return nil, err
+		}
+		if len(matched) == 0 {
+			return c.selectBack(ctx, ret, none, args, nil)
+		}
+		stmt := append([]node{kw("UPDATE")}, ret.ref...)
+		stmt = append(stmt, kw("SET"))
+		stmt = append(stmt, ret.set...)
+		if ret.where != nil {
+			stmt = append(stmt, kw("WHERE"))
+			stmt = append(stmt, ret.where...)
+		}
+		if _, err := c.exec(ctx, stmt, args, nil); err != nil {
+			return nil, err
+		}
+		return c.selectBack(ctx, ret, whole, args, nil)
+
+	case stmtDelete:
+		q := append([]node{kw("SELECT")}, ret.exprs...)
+		q = append(q, kw("FROM"))
+		q = append(q, ret.ref...)
+		if ret.where != nil {
+			q = append(q, kw("WHERE"))
+			q = append(q, ret.where...)
+		}
+		q = append(q, kw("FOR"), kw("UPDATE"))
+		rows, err := c.query(ctx, q, args, nil)
+		if err != nil {
+			return nil, err
+		}
+		buf, full, err := readAll(rows, -1)
+		if err != nil || len(full) == 0 {
+			return buf, err
+		}
+		// The FROM item keeps the statement's alias, which its WHERE may use.
+		stmt := append([]node{kw("DELETE"), kw("FROM")}, ret.ref...)
+		if ret.where != nil {
+			stmt = append(stmt, kw("WHERE"))
+			stmt = append(stmt, ret.where...)
+		}
+		if _, err := c.exec(ctx, stmt, args, nil); err != nil {
+			return nil, err
+		}
+		return buf, nil
+	}
+	return nil, untranslatable("RETURNING on this statement")
 }
 
 func sameColumns(a, b []string) bool {

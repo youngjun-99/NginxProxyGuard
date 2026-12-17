@@ -37,6 +37,7 @@ func openMySQL(t *testing.T) *sql.DB {
 		"DROP TABLE IF EXISTS drv_items",
 		"DROP TABLE IF EXISTS drv_counters",
 		"DROP TABLE IF EXISTS drv_serial",
+		"DROP TABLE IF EXISTS drv_single",
 		`CREATE TABLE drv_items (
 			id CHAR(36) NOT NULL DEFAULT (UUID()) PRIMARY KEY,
 			name VARCHAR(100) NOT NULL,
@@ -52,6 +53,12 @@ func openMySQL(t *testing.T) *sql.DB {
 			PRIMARY KEY (bucket, host)
 		)`,
 		`CREATE TABLE drv_serial (id BIGINT AUTO_INCREMENT PRIMARY KEY, v TEXT)`,
+		// A singleton, as NPG's global settings tables: no key, one row.
+		`CREATE TABLE drv_single (
+			mode VARCHAR(20) NOT NULL DEFAULT 'log',
+			n INT NOT NULL DEFAULT 0,
+			UNIQUE KEY uq_drv_single ((1))
+		)`,
 	} {
 		if _, err := db.Exec(Raw(ddl)); err != nil {
 			t.Fatalf("%s: %v", ddl, err)
@@ -59,6 +66,39 @@ func openMySQL(t *testing.T) *sql.DB {
 	}
 	forgetTableMeta()
 	return db
+}
+
+// TestMySQLSingletonReturning covers RETURNING on a table with no key that a
+// unique index on a constant keeps to one row: the row a write touched is the
+// table's only row.
+func TestMySQLSingletonReturning(t *testing.T) {
+	db := openMySQL(t)
+	ctx := context.Background()
+	var mode string
+	var n int
+
+	if err := db.QueryRowContext(ctx, `INSERT INTO drv_single (mode) VALUES ($1) RETURNING mode, n`, "block").Scan(&mode, &n); err != nil || mode != "block" || n != 0 {
+		t.Fatalf("INSERT RETURNING: %q %d %v", mode, n, err)
+	}
+	if err := db.QueryRowContext(ctx, `INSERT INTO drv_single (mode) VALUES ('x') ON CONFLICT DO NOTHING RETURNING mode`).Scan(&mode); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("DO NOTHING on the existing row: %q %v", mode, err)
+	}
+	if err := db.QueryRowContext(ctx, `UPDATE drv_single SET n = n + 1, mode = $1 RETURNING mode, n`, "log").Scan(&mode, &n); err != nil || mode != "log" || n != 1 {
+		t.Fatalf("UPDATE RETURNING: %q %d %v", mode, n, err)
+	}
+	if err := db.QueryRowContext(ctx, `UPDATE drv_single SET n = 9 WHERE mode = 'block' RETURNING n`).Scan(&n); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("UPDATE matching nothing: %d %v", n, err)
+	}
+	if err := db.QueryRowContext(ctx, `UPDATE drv_single SET n = 1 RETURNING n`).Scan(&n); err != nil || n != 1 {
+		t.Fatalf("UPDATE that changes nothing: %d %v", n, err)
+	}
+	if err := db.QueryRowContext(ctx, `DELETE FROM drv_single WHERE mode = $1 RETURNING n`, "log").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("DELETE RETURNING: %d %v", n, err)
+	}
+	var left int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drv_single`).Scan(&left); err != nil || left != 0 {
+		t.Fatalf("rows left after DELETE: %d %v", left, err)
+	}
 }
 
 func TestMySQLReturning(t *testing.T) {
@@ -199,6 +239,18 @@ func TestMySQLExpressions(t *testing.T) {
 	var first string
 	if err := db.QueryRowContext(ctx, `SELECT tags[1] FROM drv_items WHERE name = 'Alpha'`).Scan(&first); err != nil || first != "a.example" {
 		t.Fatalf("subscript: %q %v", first, err)
+	}
+	// array_to_string joins in order; an empty array is an empty string.
+	var joined, empty string
+	if err := db.QueryRowContext(ctx, `SELECT array_to_string(tags, ' ') FROM drv_items WHERE name = 'Alpha'`).Scan(&joined); err != nil || joined != "a.example b.example" {
+		t.Fatalf("array_to_string: %q %v", joined, err)
+	}
+	if err := db.QueryRowContext(ctx, `SELECT array_to_string(tags, ',') FROM drv_items WHERE name = 'beta'`).Scan(&empty); err != nil || empty != "" {
+		t.Fatalf("array_to_string of an empty array: %q %v", empty, err)
+	}
+	var matched int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drv_items WHERE array_to_string(tags, ' ') ILIKE $1`, "%A.EXAMPLE B%").Scan(&matched); err != nil || matched != 1 {
+		t.Fatalf("array_to_string ILIKE: %d %v", matched, err)
 	}
 	var overlap int
 	db.QueryRowContext(ctx, `SELECT COUNT(*) FROM drv_items WHERE tags && $1`, pq.StringArray{"x", "a.example"}).Scan(&overlap)

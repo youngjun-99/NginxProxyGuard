@@ -259,6 +259,8 @@ func (r *rewriter) functions(items []node, _ ctx) ([]node, error) {
 			repl = call("NULLIF", call("JSON_LENGTH", arrayJSON(argv[0])), []node{num("0")})
 		case "cardinality":
 			repl = call("JSON_LENGTH", arrayJSON(argv[0]))
+		case "array_to_string":
+			repl, err = arrayToString(argv)
 
 		case "length", "char_length", "character_length":
 			repl = call("CHAR_LENGTH", argv...)
@@ -631,4 +633,40 @@ func selectAliasFor(before []node, expr []node) string {
 		}
 	}
 	return ""
+}
+
+// arrayToString is array_to_string(arr, sep) on a text[] value: the elements
+// in order, joined by sep. MySQL has no array join, so the elements come from
+// JSON_TABLE over the array's JSON view and GROUP_CONCAT joins them, in a
+// subquery correlated to arr. As in PostgreSQL, an empty array gives an empty
+// string and a NULL array NULL. The separator must be a literal
+// (GROUP_CONCAT's SEPARATOR is one); the three-argument form, which spells
+// NULL elements, is refused.
+func arrayToString(argv [][]node) ([]node, error) {
+	if len(argv) != 2 {
+		return nil, untranslatable("array_to_string arity")
+	}
+	if len(argv[1]) != 1 || !argv[1][0].isKind(tkString) {
+		return nil, untranslatable("array_to_string with a computed separator")
+	}
+	const alias = "_npg_elem"
+	columns := paren(
+		kw("i"), kw("FOR"), kw("ORDINALITY"), comma(),
+		kw("v"), kw("TEXT"), kw("PATH"), lit("$"),
+	)
+	jsonTable := call("JSON_TABLE", arrayJSON(clone(argv[0])), append([]node{lit("$[*]"), kw("COLUMNS")}, columns))
+	concat := []node{kw("GROUP_CONCAT"), paren(
+		kw(alias), dot(), kw("v"),
+		kw("ORDER"), kw("BY"), kw(alias), dot(), kw("i"),
+		kw("SEPARATOR"), argv[1][0],
+	)}
+	sub := append([]node{kw("SELECT")}, concat...)
+	sub = append(sub, kw("FROM"))
+	sub = append(sub, jsonTable...)
+	sub = append(sub, kw("AS"), kw(alias))
+	out := []node{kw("CASE"), kw("WHEN")}
+	out = append(out, clone(argv[0])...)
+	out = append(out, kw("IS"), kw("NULL"), kw("THEN"), kw("NULL"), kw("ELSE"))
+	out = append(out, call("COALESCE", []node{paren(sub...)}, []node{lit("")})...)
+	return append(out, kw("END")), nil
 }

@@ -9,6 +9,7 @@ import (
 	"net"
 
 	"nginx-proxy-guard/internal/database"
+	"nginx-proxy-guard/internal/database/dialect"
 	"nginx-proxy-guard/internal/model"
 	"nginx-proxy-guard/pkg/cache"
 
@@ -924,12 +925,18 @@ func (r *ProxyHostRepository) GetByDomain(ctx context.Context, domain string) (*
 // actions answered "not found" on a wildcard or mixed-case host.
 func (r *ProxyHostRepository) getByServedDomain(ctx context.Context, domain string) (*model.ProxyHost, error) {
 	var id string
-	err := r.db.QueryRowContext(ctx, `
+	var err error
+	if dialect.IsMySQL() {
+		err = r.db.QueryRowContext(ctx, mysqlServedDomainQuery, domain, domain, domain).Scan(&id)
+	} else {
+		//npg:pg-only
+		err = r.db.QueryRowContext(ctx, `
 		SELECT p.id FROM proxy_hosts p, unnest(p.domain_names) AS d(name)
 		WHERE lower(d.name) = lower($1)
 		   OR (d.name LIKE '*.%' AND right(lower($1), length(d.name) - 1) = lower(substr(d.name, 2)))
 		ORDER BY lower(d.name) = lower($1) DESC, length(d.name) DESC
 		LIMIT 1`, domain).Scan(&id)
+	}
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -938,6 +945,20 @@ func (r *ProxyHostRepository) getByServedDomain(ctx context.Context, domain stri
 	}
 	return r.GetByID(ctx, id)
 }
+
+// mysqlServedDomainQuery is getByServedDomain's query for MySQL, which keeps
+// domain_names as the lib/pq array literal: JSON_TABLE over its JSON view
+// stands in for unnest, and CHAR_LENGTH for length. The domain is bound three
+// times, once for each ?. The wildcard branch only sees names of two or more
+// characters, so RIGHT never gets the negative length it treats differently
+// from PostgreSQL.
+var mysqlServedDomainQuery = dialect.Raw(`
+		SELECT p.id FROM proxy_hosts p
+		CROSS JOIN JSON_TABLE(` + mysqlArrayJSON("p.domain_names") + `, '$[*]' COLUMNS (name VARCHAR(512) PATH '$')) AS d
+		WHERE LOWER(d.name) = LOWER(?)
+		   OR (d.name LIKE '*.%' AND RIGHT(LOWER(?), CHAR_LENGTH(d.name) - 1) = LOWER(SUBSTR(d.name, 2)))
+		ORDER BY LOWER(d.name) = LOWER(?) DESC, CHAR_LENGTH(d.name) DESC
+		LIMIT 1`)
 
 // ListLegacyZoneRefTexts returns the Advanced Config of the hosts that may use
 // a rate limit zone by its name from before v2.62.0, for
